@@ -431,6 +431,9 @@ CONTAINERS
 __________________________________________________________________________
 WIDGETS
 
+10. markdown viewer: 
+ - see https://github.com/foxfriends/paper-terminal
+
 10. pop-up file selector 
     
 10. numbers textbox + dial slider is a nice pattern which should be grouped
