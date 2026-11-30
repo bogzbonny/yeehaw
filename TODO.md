@@ -261,6 +261,7 @@ BUGFIXES/PATCHES
     side the image "loops" to the next line and leaves "skip" artifacts on the next row
 
 05. neovim editor, doesn't save if you do :wq (does if you do :w)
+05. look at how neovim does it here: https://github.com/glacambre/firenvim
 
 05. scrollbar bugfix. when in the textbox and deleting the final character
     the v-scrollbar will often jump around back and forth between the middle and
