@@ -20,7 +20,6 @@ pub mod sorting_hat;
 pub mod style;
 pub mod tui;
 
-#[cfg(feature = "bat")]
 pub mod ansi;
 
 pub use {

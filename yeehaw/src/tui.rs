@@ -240,7 +240,7 @@ impl Tui {
                                     }
                                 }
 
-                                CTEvent::Resize(_, _) => {
+                                CTEvent::Resize(width, height) => {
                                     if let Some(inline) = &mut self.inline {
                                         let scr_height = terminal::size()?.1;
                                         let mut inline = inline.borrow_mut();
@@ -272,8 +272,9 @@ impl Tui {
                                     }
 
                                     let ctx = self.context();
-                                    let dr = self.draw_region();
-                                    let loc = DynLocation::new_fixed(0, dr.size.width as i32, 0, dr.size.height as i32);
+                                    // Use the size carried by the resize event; querying the
+                                    // terminal here can observe a stale/intermediate size.
+                                    let loc = DynLocation::new_fixed(0, width as i32, 0, height as i32);
                                     // There should only be one element at index 0 in the upper level EO
                                     self.cup.eo.update_el_primary_location(self.main_el_id.clone(), loc);
                                     let _ = self.cup.eo.get_element(&self.main_el_id).expect("main element missing").receive_event(&ctx, Event::Resize{});

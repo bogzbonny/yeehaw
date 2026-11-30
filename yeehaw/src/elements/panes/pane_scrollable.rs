@@ -34,6 +34,7 @@ struct PSDrawDetails {
     y_off: usize,
     max_x: usize,
     max_y: usize,
+    view_size: Size,
 }
 
 #[yeehaw_derive::impl_pane_basics_from(pane)]
@@ -106,6 +107,14 @@ impl PaneScrollable {
 
     pub fn clear_elements(&self) {
         self.pane.eo.clear_elements()
+    }
+
+    /// The outer viewport size, as opposed to the last inner content draw size.
+    fn view_size(&self) -> Size {
+        self.last_draw_details
+            .borrow()
+            .as_ref()
+            .map_or_else(|| *self.get_last_size(), |details| details.view_size)
     }
 
     // ------------------------------------
@@ -246,6 +255,7 @@ impl Element for PaneScrollable {
             y_off,
             max_x,
             max_y,
+            view_size: dr.size,
         });
 
         let force_update = force_update || scope_changed;
@@ -283,14 +293,14 @@ impl Element for PaneScrollable {
     }
 
     fn set_content_x_offset(&self, dr: Option<&DrawRegion>, x: usize) {
-        let size = if let Some(dr) = dr { dr.size } else { *self.get_last_size() };
+        let size = dr.map_or_else(|| self.view_size(), |dr| dr.size);
         let offset = self.get_content_width(dr).saturating_sub(size.width.into());
         let offset = if x > offset { offset } else { x };
         *self.content_offset_x.borrow_mut() = offset
     }
 
     fn set_content_y_offset(&self, dr: Option<&DrawRegion>, y: usize) {
-        let size = if let Some(dr) = dr { dr.size } else { *self.get_last_size() };
+        let size = dr.map_or_else(|| self.view_size(), |dr| dr.size);
         let offset = self
             .get_content_height(dr)
             .saturating_sub(size.height.into());
@@ -305,7 +315,7 @@ impl Element for PaneScrollable {
         *self.content_offset_y.borrow()
     }
     fn get_content_width(&self, dr: Option<&DrawRegion>) -> usize {
-        let size = if let Some(dr) = dr { dr.size } else { *self.get_last_size() };
+        let size = dr.map_or_else(|| self.view_size(), |dr| dr.size);
         if *self.expand_to_fill_width.borrow() && size.width as usize > *self.content_width.borrow()
         {
             size.width as usize
@@ -314,7 +324,7 @@ impl Element for PaneScrollable {
         }
     }
     fn get_content_height(&self, dr: Option<&DrawRegion>) -> usize {
-        let size = if let Some(dr) = dr { dr.size } else { *self.get_last_size() };
+        let size = dr.map_or_else(|| self.view_size(), |dr| dr.size);
         if *self.expand_to_fill_height.borrow()
             && size.height as usize > *self.content_height.borrow()
         {
