@@ -8,7 +8,7 @@ use {
         cursor::{self, MoveTo},
         event::{
             DisableMouseCapture, EnableMouseCapture, Event as CTEvent, EventStream,
-            KeyEvent as CTKeyEvent, MouseEvent as CTMouseEvent,
+            KeyEvent as CTKeyEvent, MouseEvent as CTMouseEvent, MouseEventKind,
         },
         execute, queue, style, terminal,
     },
@@ -297,6 +297,12 @@ impl Tui {
                     if process_event_resps(resps, None, &self.cup.eo, self.main_el_id.clone())? {
                         break Ok(());
                     }
+                    // An element that spams internal events (e.g. a PTY pane
+                    // streaming output) keeps re-arming the `delay` sleep, so the
+                    // delay branch below never fires and drawing stalls. Render
+                    // here too; `render` is throttled to `animation_speed`, so
+                    // this only actually draws at the animation cadence.
+                    self.render()?;
                 }
 
                 // exit
@@ -359,7 +365,19 @@ impl Tui {
     /// process_event_mouse handles mouse events
     //                                                                        exit-tui
     pub fn process_event_mouse(&mut self, mut mouse_ev: CTMouseEvent) -> Result<bool, Error> {
-        if self.last_mouse.elapsed() < self.animation_speed || self.mouse_processing {
+        // Coalescing rapid mouse *motion* keeps the backlog from growing, but a
+        // scroll-wheel notch is discrete input. Coalescing scroll events drops
+        // notches and caps scrolling at one notch per animation tick, which feels
+        // laggy. Always process scroll events immediately.
+        let is_scroll = matches!(
+            mouse_ev.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        );
+        if !is_scroll && (self.last_mouse.elapsed() < self.animation_speed || self.mouse_processing)
+        {
             // add to the mouse backlock removing from the front if it gets too long
             self.mouse_backlog.replace(mouse_ev);
             return Ok(false);

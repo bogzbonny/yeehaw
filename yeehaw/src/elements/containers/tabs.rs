@@ -27,11 +27,27 @@ pub struct TabsTop {
     /// the style for the normal tabs
     pub normal_style: Rc<RefCell<Style>>,
 
+    /// parallel to `els`: whether the tab's close button is enabled
+    pub closeables: Rc<RefCell<Vec<bool>>>,
+    /// parallel to `els`: close button callbacks
+    pub close_fns: Rc<RefCell<Vec<Option<OnCloseFn>>>>,
+    /// foreground colour of an enabled close button (its background follows
+    /// the tab's own style so it does not punch a hole in the tab)
+    pub close_fg: Rc<RefCell<Color>>,
+    /// foreground colour of a disabled close button
+    pub close_disabled_fg: Rc<RefCell<Color>>,
+
     pub is_dirty: Rc<RefCell<bool>>,
     pub cached_drawing: Rc<RefCell<Vec<DrawChPos>>>,
 }
 
 pub type OnOpenFn = Option<Box<dyn FnOnce()>>;
+pub type OnCloseFn = Box<dyn Fn()>;
+
+/// Width in chars of the close button drawn after every tab name.
+pub const TAB_CLOSE_WIDTH: usize = 1;
+/// The close button glyph.
+pub const TAB_CLOSE_MARKER: &str = "x";
 
 impl TabsTop {
     const KIND: &'static str = "tabs_top";
@@ -54,6 +70,10 @@ impl TabsTop {
                     .with_bg(Color::LIGHT_YELLOW)
                     .with_fg(Color::BLACK),
             )),
+            closeables: Rc::new(RefCell::new(Vec::new())),
+            close_fns: Rc::new(RefCell::new(Vec::new())),
+            close_fg: Rc::new(RefCell::new(Color::BLACK)),
+            close_disabled_fg: Rc::new(RefCell::new(Color::GREY10)),
             is_dirty: Rc::new(RefCell::new(true)),
             cached_drawing: Rc::new(RefCell::new(Vec::new())),
         };
@@ -79,17 +99,57 @@ impl TabsTop {
     }
 
     pub fn push<S: Into<String>>(&self, el: ElementID, name: S, on_open_fn: OnOpenFn) {
+        self.push_full(el, name, on_open_fn, false, None);
+    }
+
+    /// Push a tab together with its close button configuration.
+    pub fn push_full<S: Into<String>>(
+        &self, el: ElementID, name: S, on_open_fn: OnOpenFn, closeable: bool,
+        on_close_fn: Option<OnCloseFn>,
+    ) {
         self.els.borrow_mut().push((el, name.into(), on_open_fn));
+        self.closeables.borrow_mut().push(closeable);
+        self.close_fns.borrow_mut().push(on_close_fn);
         self.is_dirty.replace(true);
+    }
+
+    /// Enable or disable a tab's close button (a disabled button is drawn
+    /// greyed out and ignores clicks).
+    pub fn set_closeable(&self, idx: usize, closeable: bool) {
+        if let Some(flag) = self.closeables.borrow_mut().get_mut(idx) {
+            if *flag != closeable {
+                *flag = closeable;
+                self.is_dirty.replace(true);
+            }
+        }
+    }
+
+    /// Replace a tab's name.
+    pub fn set_name<S: Into<String>>(&self, idx: usize, name: S) {
+        let name = name.into();
+        if let Some((_, current, _)) = self.els.borrow_mut().get_mut(idx) {
+            if *current != name {
+                *current = name;
+                self.is_dirty.replace(true);
+            }
+        }
     }
 
     pub fn insert<S: Into<String>>(&self, idx: usize, el: ElementID, name: S) {
         self.els.borrow_mut().insert(idx, (el, name.into(), None));
+        self.closeables.borrow_mut().insert(idx, false);
+        self.close_fns.borrow_mut().insert(idx, None);
         self.is_dirty.replace(true);
     }
 
     pub fn remove(&self, idx: usize) -> ElementID {
         let (el_id, _, _) = self.els.borrow_mut().remove(idx);
+        if idx < self.closeables.borrow().len() {
+            self.closeables.borrow_mut().remove(idx);
+        }
+        if idx < self.close_fns.borrow().len() {
+            self.close_fns.borrow_mut().remove(idx);
+        }
         self.is_dirty.replace(true);
         el_id
     }
@@ -97,6 +157,20 @@ impl TabsTop {
     pub fn clear(&self) {
         self.is_dirty.replace(true);
         self.els.borrow_mut().clear();
+        self.closeables.borrow_mut().clear();
+        self.close_fns.borrow_mut().clear();
+    }
+
+    /// X span of a tab: its full name plus the close button.
+    fn tab_width(&self, idx: usize) -> usize {
+        let prefix = self.tab_prefix.borrow();
+        let suffix = self.tab_suffix.borrow();
+        let name_len = self
+            .els
+            .borrow()
+            .get(idx)
+            .map_or(0, |(_, name, _)| name.chars().count());
+        prefix.chars().count() + name_len + suffix.chars().count() + TAB_CLOSE_WIDTH
     }
 
     pub fn get_selected_id(&self) -> Option<ElementID> {
@@ -120,15 +194,31 @@ impl Element for TabsTop {
                     let y = me.row as usize;
                     if y == 0 {
                         let mut pos = 0usize;
-                        for (i, name) in self.get_full_names().iter().enumerate() {
-                            let name_len = name.chars().count();
-                            if x >= pos && x < pos + name_len {
+                        for i in 0..self.els.borrow().len() {
+                            let width = self.tab_width(i);
+                            if x >= pos && x < pos + width {
+                                let closeable =
+                                    self.closeables.borrow().get(i).copied().unwrap_or(false);
+                                if closeable && x + TAB_CLOSE_WIDTH >= pos + width {
+                                    // Close button click. Take the callback out
+                                    // of the borrow before invoking it: the
+                                    // callback mutates the tab list.
+                                    let close_fn = self
+                                        .close_fns
+                                        .borrow_mut()
+                                        .get_mut(i)
+                                        .and_then(Option::take);
+                                    if let Some(close_fn) = close_fn {
+                                        close_fn();
+                                    }
+                                    return (true, EventResponses::default());
+                                }
                                 *self.selected.borrow_mut() = Some(i);
                                 let (_, resps) = self.pane.receive_event(ctx, ev);
                                 self.is_dirty.replace(true);
                                 return (true, resps);
                             }
-                            pos += name_len;
+                            pos += width;
                         }
                     }
                 }
@@ -145,30 +235,52 @@ impl Element for TabsTop {
         }
         let mut chs = Vec::new();
         let mut pos = 0usize;
-        for (i, name_) in self
-            .els
-            .borrow()
-            .iter()
-            .map(|(_, name, _)| name)
-            .enumerate()
-        {
+        let selected = *self.selected.borrow();
+        for i in 0..self.els.borrow().len() {
+            let (name_, closeable) = {
+                let els = self.els.borrow();
+                let closeable = self.closeables.borrow().get(i).copied().unwrap_or(false);
+                (els[i].1.clone(), closeable)
+            };
+
             let mut name = self.tab_prefix.borrow().clone();
-            name.push_str(name_);
+            name.push_str(&name_);
             name.push_str(&self.tab_suffix.borrow());
 
-            let style = if let Some(sel) = *self.selected.borrow() {
-                if i == sel {
-                    self.highlight_style.borrow().clone()
-                } else {
-                    self.normal_style.borrow().clone()
-                }
+            let style = if selected == Some(i) {
+                self.highlight_style.borrow().clone()
             } else {
                 self.normal_style.borrow().clone()
             };
             let name_len = name.chars().count();
-            let name_chs = DrawChPos::new_from_string(name, pos as u16, 0, style);
+            let name_chs = DrawChPos::new_from_string(name, pos as u16, 0, style.clone());
             pos += name_len;
             chs.extend(name_chs.0);
+
+            // Reuse the tab's own style (and therefore its background) and
+            // only override the foreground.
+            let close_style = if closeable {
+                style.clone().with_fg(self.close_fg.borrow().clone())
+            } else {
+                style
+                    .clone()
+                    .with_fg(self.close_disabled_fg.borrow().clone())
+            };
+            let close_chs = DrawChPos::new_from_string(
+                TAB_CLOSE_MARKER.to_string(),
+                pos as u16,
+                0,
+                close_style,
+            );
+            pos += TAB_CLOSE_WIDTH;
+            chs.extend(close_chs.0);
+        }
+        // Blank out the rest of the row: names change (a stale tab's countdown
+        // shrinks), so a shorter row would otherwise leave old glyphs behind.
+        let width = usize::from(dr.size.width);
+        if pos < width {
+            let pad = " ".repeat(width - pos);
+            chs.extend(DrawChPos::new_from_string(pad, pos as u16, 0, Style::default_const()).0);
         }
         self.is_dirty.replace(false);
         // NOTE extend instead of update as we already have an update (don't want to overwrite)
@@ -208,6 +320,35 @@ impl Tabs {
     /// in order to fit the new element
     pub fn push<S: Into<String>>(&self, el: Box<dyn Element>, name: S) {
         self.push_with_on_open_fn(el, name, None)
+    }
+
+    /// Push a tab with a close button. A disabled close button is drawn
+    /// greyed out and ignores clicks.
+    pub fn push_with_close<S: Into<String>>(
+        &self, el: Box<dyn Element>, name: S, closeable: bool, on_close_fn: Option<OnCloseFn>,
+    ) {
+        Self::sanitize_el_location(&*el);
+        self.tabs_top
+            .push_full(el.id(), name.into(), None, closeable, on_close_fn);
+        self.lower.add_element(el.clone());
+        let idx = self.tabs_top.els.borrow().len() - 1;
+        if self.tabs_top.selected.borrow().is_none() {
+            self.tabs_top.selected.replace(Some(idx));
+            self.set_tab_view_pane(None, Some(idx));
+        } else {
+            el.set_visible(false);
+            el.set_focused(false);
+        }
+    }
+
+    /// Enable or disable a tab's close button.
+    pub fn set_closeable(&self, idx: usize, closeable: bool) {
+        self.tabs_top.set_closeable(idx, closeable);
+    }
+
+    /// Replace a tab's name.
+    pub fn set_name<S: Into<String>>(&self, idx: usize, name: S) {
+        self.tabs_top.set_name(idx, name);
     }
 
     /// add an element to the end of the stack resizing the other elements
@@ -262,6 +403,23 @@ impl Tabs {
     pub fn remove(&self, idx: usize) {
         let el_id = self.tabs_top.remove(idx);
         self.lower.remove_element(&el_id);
+        // Keep the selection on a tab that still exists.
+        let old_selected = *self.tabs_top.selected.borrow();
+        let len = self.tabs_top.els.borrow().len();
+        let new_selected = match old_selected {
+            None => None,
+            Some(_) if len == 0 => None,
+            Some(sel) if sel == idx => Some(idx.min(len - 1)),
+            Some(sel) if sel > idx => Some(sel - 1),
+            Some(sel) => Some(sel),
+        };
+        *self.tabs_top.selected.borrow_mut() = new_selected;
+        // When the selected tab was the one removed, a different element now
+        // occupies that slot and still needs showing; otherwise the selection
+        // moved but the element it points at is unchanged.
+        if old_selected == Some(idx) {
+            self.set_tab_view_pane(None, new_selected);
+        }
     }
 
     pub fn clear(&self) {

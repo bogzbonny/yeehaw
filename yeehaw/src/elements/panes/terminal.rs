@@ -8,7 +8,7 @@ use {
     portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize},
     std::{
         io::{BufWriter, Read, Write},
-        sync::{Arc, RwLock},
+        sync::{atomic::{AtomicBool, Ordering}, Arc, RwLock},
     },
     tokio::task::spawn_blocking,
 };
@@ -28,6 +28,12 @@ pub struct TerminalPane {
     pub prev_draw: Rc<RefCell<Vec<DrawChPos>>>,
 
     pub pty_killer: Rc<RefCell<Box<dyn ChildKiller>>>,
+
+    /// Whether the spawned process is still running. Flipped false by the
+    /// waiter task once the child exits, so an embedder can detect the process
+    /// ending without watching the destruct event (which only reaches this pane
+    /// while it is focused).
+    pub child_alive: Arc<AtomicBool>,
 }
 
 #[yeehaw_derive::impl_pane_basics_from(pane)]
@@ -63,12 +69,15 @@ impl TerminalPane {
 
         let mut child = pty_pair.slave.spawn_command(cmd)?;
         let killer = child.clone_killer();
+        let child_alive = Arc::new(AtomicBool::new(true));
+        let child_alive_for_wait = child_alive.clone();
         let ev_tx_ = ctx.ev_tx.clone();
         let n = Self::custom_destruct_event_name(pane.id());
         spawn_blocking(move || {
             // ignore exit status
             // NOTE this wait can be killed by the killer
             let _ = child.wait();
+            child_alive_for_wait.store(false, Ordering::SeqCst);
             drop(pty_pair.slave);
 
             // here blocking send will generate an error if the
@@ -119,6 +128,7 @@ impl TerminalPane {
             cursor: Rc::new(RefCell::new(cur)),
             prev_draw: Rc::new(RefCell::new(Vec::new())),
             pty_killer: Rc::new(RefCell::new(killer)),
+            child_alive,
         };
         out.pane
             .set_focused_receivable_events(out.focused_rec_evs());
@@ -140,6 +150,11 @@ impl TerminalPane {
 
     pub fn disable_cursor(&self) {
         *self.disable_cursor.borrow_mut() = true;
+    }
+
+    /// Whether the spawned process is still running.
+    pub fn is_alive(&self) -> bool {
+        self.child_alive.load(Ordering::SeqCst)
     }
 
     pub fn execute_command<S: Into<String>>(&self, cmd: S) {
