@@ -37,6 +37,9 @@ pub struct TabsTop {
     /// foreground colour of a disabled close button
     pub close_disabled_fg: Rc<RefCell<Color>>,
 
+    /// horizontal scroll offset in chars, for when the tabs overflow the pane
+    pub scroll_x: Rc<RefCell<usize>>,
+
     pub is_dirty: Rc<RefCell<bool>>,
     pub cached_drawing: Rc<RefCell<Vec<DrawChPos>>>,
 }
@@ -48,6 +51,8 @@ pub type OnCloseFn = Box<dyn Fn()>;
 pub const TAB_CLOSE_WIDTH: usize = 1;
 /// The close button glyph.
 pub const TAB_CLOSE_MARKER: &str = "x";
+/// Chars scrolled per horizontal wheel notch.
+pub const TAB_SCROLL_CHARS: usize = 3;
 
 impl TabsTop {
     const KIND: &'static str = "tabs_top";
@@ -74,6 +79,7 @@ impl TabsTop {
             close_fns: Rc::new(RefCell::new(Vec::new())),
             close_fg: Rc::new(RefCell::new(Color::BLACK)),
             close_disabled_fg: Rc::new(RefCell::new(Color::GREY10)),
+            scroll_x: Rc::new(RefCell::new(0)),
             is_dirty: Rc::new(RefCell::new(true)),
             cached_drawing: Rc::new(RefCell::new(Vec::new())),
         };
@@ -161,6 +167,29 @@ impl TabsTop {
         self.close_fns.borrow_mut().clear();
     }
 
+    /// Total width of all tabs including their close buttons.
+    fn total_width(&self) -> usize {
+        let len = self.els.borrow().len();
+        (0..len).map(|i| self.tab_width(i)).sum()
+    }
+
+    /// Scroll offset clamped to the tab row and the pane width.
+    fn visible_offset(&self, view_width: usize) -> usize {
+        let max = self.total_width().saturating_sub(view_width);
+        (*self.scroll_x.borrow()).min(max)
+    }
+
+    /// Scroll the tab row horizontally by `delta` chars, clamped to its ends.
+    fn scroll_by(&self, delta: isize, view_width: usize) {
+        let max = self.total_width().saturating_sub(view_width);
+        let mut offset = self.scroll_x.borrow_mut();
+        let new = (*offset as isize + delta).clamp(0, max as isize) as usize;
+        if new != *offset {
+            *offset = new;
+            self.is_dirty.replace(true);
+        }
+    }
+
     /// X span of a tab: its full name plus the close button.
     fn tab_width(&self, idx: usize) -> usize {
         let prefix = self.tab_prefix.borrow();
@@ -183,14 +212,45 @@ impl TabsTop {
     }
 }
 
+/// Append `text`, whose first char sits at absolute x `start`, clipped to the
+/// visible window `[offset, offset + width)` and drawn at element-relative x.
+fn push_clipped(
+    chs: &mut Vec<DrawChPos>, text: &str, start: usize, offset: usize, width: usize, style: Style,
+) {
+    let end = start + text.chars().count();
+    let vis_start = start.max(offset);
+    let vis_end = end.min(offset.saturating_add(width));
+    if vis_start >= vis_end {
+        return;
+    }
+    let s: String = text
+        .chars()
+        .skip(vis_start - start)
+        .take(vis_end - vis_start)
+        .collect();
+    chs.extend(DrawChPos::new_from_string(s, (vis_start - offset) as u16, 0, style).0);
+}
+
 #[yeehaw_derive::impl_element_from(pane)]
 impl Element for TabsTop {
     fn receive_event(&self, ctx: &Context, ev: Event) -> (bool, EventResponses) {
         #[allow(clippy::single_match)]
         match ev {
             Event::Mouse(ref me) => {
+                let width = usize::from(me.dr.size.width);
+                let delta = match me.kind {
+                    MouseEventKind::ScrollLeft => Some(-(TAB_SCROLL_CHARS as isize)),
+                    MouseEventKind::ScrollRight => Some(TAB_SCROLL_CHARS as isize),
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    if self.total_width() > width {
+                        self.scroll_by(delta, width);
+                        return (true, EventResponses::default());
+                    }
+                }
                 if let MouseEventKind::Up(MouseButton::Left) = me.kind {
-                    let x = me.column as usize;
+                    let x = (me.column as usize).saturating_add(self.visible_offset(width));
                     let y = me.row as usize;
                     if y == 0 {
                         let mut pos = 0usize;
@@ -233,6 +293,8 @@ impl Element for TabsTop {
         if !force_update && !*self.is_dirty.borrow() {
             return upds;
         }
+        let width = usize::from(dr.size.width);
+        let offset = self.visible_offset(width);
         let mut chs = Vec::new();
         let mut pos = 0usize;
         let selected = *self.selected.borrow();
@@ -253,9 +315,8 @@ impl Element for TabsTop {
                 self.normal_style.borrow().clone()
             };
             let name_len = name.chars().count();
-            let name_chs = DrawChPos::new_from_string(name, pos as u16, 0, style.clone());
+            push_clipped(&mut chs, &name, pos, offset, width, style.clone());
             pos += name_len;
-            chs.extend(name_chs.0);
 
             // Reuse the tab's own style (and therefore its background) and
             // only override the foreground.
@@ -266,21 +327,15 @@ impl Element for TabsTop {
                     .clone()
                     .with_fg(self.close_disabled_fg.borrow().clone())
             };
-            let close_chs = DrawChPos::new_from_string(
-                TAB_CLOSE_MARKER.to_string(),
-                pos as u16,
-                0,
-                close_style,
-            );
+            push_clipped(&mut chs, TAB_CLOSE_MARKER, pos, offset, width, close_style);
             pos += TAB_CLOSE_WIDTH;
-            chs.extend(close_chs.0);
         }
         // Blank out the rest of the row: names change (a stale tab's countdown
         // shrinks), so a shorter row would otherwise leave old glyphs behind.
-        let width = usize::from(dr.size.width);
-        if pos < width {
-            let pad = " ".repeat(width - pos);
-            chs.extend(DrawChPos::new_from_string(pad, pos as u16, 0, Style::default_const()).0);
+        let end = pos.min(offset.saturating_add(width)).saturating_sub(offset);
+        if end < width {
+            let pad = " ".repeat(width - end);
+            chs.extend(DrawChPos::new_from_string(pad, end as u16, 0, Style::default_const()).0);
         }
         self.is_dirty.replace(false);
         // NOTE extend instead of update as we already have an update (don't want to overwrite)
