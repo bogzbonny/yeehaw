@@ -193,8 +193,6 @@ impl TerminalPane {
     }
 
     pub fn handle_pane_mouse_event(&self, mouse: &MouseEvent) -> bool {
-        // query for the mouse protocol being used by the terminal
-        // either sgr_mouse, normal_mouse, or rxvt_mouse
         let parser = match self.parser.read() {
             Ok(parser) => parser,
             Err(e) => {
@@ -202,14 +200,24 @@ impl TerminalPane {
                 return false;
             }
         };
-        if (*parser).screen().mouse_protocol_encoding() == vt100_yh::MouseProtocolEncoding::Sgr {
-            let input_bz = create_csi_sgr_mouse(mouse);
-            if self.writer.borrow_mut().write_all(&input_bz).is_err() {
-                return false;
-            }
-            if self.writer.borrow_mut().flush().is_err() {
-                return false;
-            }
+        let screen = parser.screen();
+        // The child has not enabled mouse reporting: capture the event but
+        // write nothing, so it never sees unrequested mouse reports.
+        if screen.mouse_protocol_mode() == vt100_yh::MouseProtocolMode::None {
+            return true;
+        }
+        // Encode in whichever protocol the child negotiated (DECSET 1006, 1005,
+        // or the classic X10 encoding).
+        let input_bz = match screen.mouse_protocol_encoding() {
+            vt100_yh::MouseProtocolEncoding::Sgr => create_csi_sgr_mouse(mouse),
+            vt100_yh::MouseProtocolEncoding::Utf8 => create_csi_utf8_mouse(mouse),
+            vt100_yh::MouseProtocolEncoding::Default => create_csi_x10_mouse(mouse),
+        };
+        if self.writer.borrow_mut().write_all(&input_bz).is_err() {
+            return false;
+        }
+        if self.writer.borrow_mut().flush().is_err() {
+            return false;
         }
         true
     }
@@ -449,6 +457,34 @@ pub fn create_csi_sgr_mouse(ev: &MouseEvent) -> Vec<u8> {
         if is_up { "m" } else { "M" }
     );
     out.into_bytes()
+}
+
+/// Encode a mouse event in the classic X10 protocol: `CSI M` followed by the
+/// button and 1-based coordinates, each offset by 32. Coordinates clamp to the
+/// protocol's single-byte maximum.
+pub fn create_csi_x10_mouse(ev: &MouseEvent) -> Vec<u8> {
+    let cb = create_cb(ev.kind, ev.modifiers);
+    let cx = (i64::from(ev.column) + 33).clamp(33, 255) as u8;
+    let cy = (i64::from(ev.row) + 33).clamp(33, 255) as u8;
+    vec![27, b'[', b'M', cb + 32, cx, cy]
+}
+
+/// Encode a mouse event in xterm's UTF-8 protocol (DECSET 1005): `CSI M`
+/// followed by the button and 1-based coordinates, each offset by 32 and
+/// written as UTF-8 so coordinates beyond the X10 range stay addressable.
+pub fn create_csi_utf8_mouse(ev: &MouseEvent) -> Vec<u8> {
+    let values = [
+        u32::from(create_cb(ev.kind, ev.modifiers)) + 32,
+        (i64::from(ev.column) + 33).clamp(33, 0x10FFFF) as u32,
+        (i64::from(ev.row) + 33).clamp(33, 0x10FFFF) as u32,
+    ];
+    let mut out = b"\x1B[M".to_vec();
+    for value in values {
+        let ch = char::from_u32(value).unwrap_or('\u{FFFD}');
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    out
 }
 
 // this function takes a MouseEventKind and KeyModifiers and returns the byte that represents the
