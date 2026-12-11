@@ -97,6 +97,11 @@ pub struct VerticalStack {
     /// minimum height allowable by resizes
     pub min_resize_height: Rc<RefCell<usize>>,
 
+    /// Last element's start and unpinned height from the previous
+    /// normalization. Its end is pinned to FULL for drawing, so restore this
+    /// before re-normalizing on a resize.
+    pub last_pin: Rc<RefCell<Option<(DynVal, DynVal)>>>,
+
     pub is_dirty: Rc<RefCell<bool>>,
 }
 
@@ -110,6 +115,7 @@ impl VerticalStack {
             els: Rc::new(RefCell::new(Vec::new())),
             last_size: Rc::new(RefCell::new(Size::new(0, 0))),
             min_resize_height: Rc::new(RefCell::new(1)),
+            last_pin: Rc::new(RefCell::new(None)),
             is_dirty: Rc::new(RefCell::new(true)),
         }
     }
@@ -120,6 +126,7 @@ impl VerticalStack {
             els: Rc::new(RefCell::new(Vec::new())),
             last_size: Rc::new(RefCell::new(Size::new(0, 0))),
             min_resize_height: Rc::new(RefCell::new(1)),
+            last_pin: Rc::new(RefCell::new(None)),
             is_dirty: Rc::new(RefCell::new(true)),
         }
     }
@@ -136,6 +143,7 @@ impl VerticalStack {
     /// add an element to the end of the stack resizing the other elements
     /// in order to fit the new element
     pub fn push(&self, el: Box<dyn Element>) {
+        self.last_pin.borrow_mut().take();
         Self::sanitize_el_location(&*el);
         self.els.borrow_mut().push(el.clone());
         self.is_dirty.replace(true);
@@ -143,6 +151,7 @@ impl VerticalStack {
     }
 
     pub fn pop(&self) {
+        self.last_pin.borrow_mut().take();
         let el = self.els.borrow_mut().pop();
         if let Some(el) = el {
             self.is_dirty.replace(true);
@@ -151,6 +160,7 @@ impl VerticalStack {
     }
 
     pub fn insert(&self, idx: usize, el: Box<dyn Element>) {
+        self.last_pin.borrow_mut().take();
         Self::sanitize_el_location(&*el);
         self.els.borrow_mut().insert(idx, el.clone());
         self.is_dirty.replace(true);
@@ -158,12 +168,14 @@ impl VerticalStack {
     }
 
     pub fn remove(&self, idx: usize) {
+        self.last_pin.borrow_mut().take();
         let el = self.els.borrow_mut().remove(idx);
         self.is_dirty.replace(true);
         self.pane.remove_element(&el.id());
     }
 
     pub fn clear(&self) {
+        self.last_pin.borrow_mut().take();
         self.els.borrow_mut().clear();
         self.is_dirty.replace(true);
         self.pane.clear_elements();
@@ -230,6 +242,20 @@ impl VerticalStack {
 
     /// normalize all the locations within the stack
     pub fn normalize_locations(&self, dr: &DrawRegion) {
+        // Undo the previous last-element end pin so its declared height takes
+        // part in re-normalization; otherwise it absorbs every resize as
+        // FULL - start.
+        if let Some((start, height)) = self.last_pin.borrow_mut().take() {
+            if let Some(el) = self.last() {
+                let loc = el.get_dyn_location_set().clone();
+                if loc.get_dyn_start_y() == start && loc.get_dyn_end_y() == DynVal::FULL {
+                    let mut loc = loc;
+                    loc.set_dyn_height(height);
+                    el.set_dyn_location_set(loc);
+                }
+            }
+        }
+
         let mut heights: Vec<DynVal> = self
             .els
             .borrow()
@@ -251,6 +277,11 @@ impl VerticalStack {
         let Some(el) = self.last() else {
             return;
         };
+        // Remember the unpinned height so the next resize can restore it.
+        if let Some(height) = heights.last().cloned() {
+            *self.last_pin.borrow_mut() =
+                Some((el.get_dyn_location_set().get_dyn_start_y(), height));
+        }
         let l = el.get_dyn_location_set().clone().with_end_y(DynVal::FULL);
         el.set_dyn_location_set(l);
     }
@@ -284,6 +315,11 @@ pub struct HorizontalStack {
     /// minimum width allowable by resizes
     pub min_resize_width: Rc<RefCell<usize>>,
 
+    /// Last element's start and unpinned width from the previous
+    /// normalization. Its end is pinned to FULL for drawing, so restore this
+    /// before re-normalizing on a resize.
+    pub last_pin: Rc<RefCell<Option<(DynVal, DynVal)>>>,
+
     pub is_dirty: Rc<RefCell<bool>>,
 }
 
@@ -297,6 +333,7 @@ impl HorizontalStack {
             els: Rc::new(RefCell::new(Vec::new())),
             last_size: Rc::new(RefCell::new(Size::new(0, 0))),
             min_resize_width: Rc::new(RefCell::new(1)),
+            last_pin: Rc::new(RefCell::new(None)),
             is_dirty: Rc::new(RefCell::new(true)),
         }
     }
@@ -307,6 +344,7 @@ impl HorizontalStack {
             els: Rc::new(RefCell::new(Vec::new())),
             last_size: Rc::new(RefCell::new(Size::new(0, 0))),
             min_resize_width: Rc::new(RefCell::new(1)),
+            last_pin: Rc::new(RefCell::new(None)),
             is_dirty: Rc::new(RefCell::new(true)),
         }
     }
@@ -323,6 +361,7 @@ impl HorizontalStack {
     /// add an element to the end of the stack resizing the other elements
     /// in order to fit the new element
     pub fn push(&self, el: Box<dyn Element>) {
+        self.last_pin.borrow_mut().take();
         Self::sanitize_el_location(&*el);
         self.els.borrow_mut().push(el.clone());
         self.is_dirty.replace(true);
@@ -330,6 +369,7 @@ impl HorizontalStack {
     }
 
     pub fn pop(&self) {
+        self.last_pin.borrow_mut().take();
         let el = self.els.borrow_mut().pop();
         if let Some(el) = el {
             self.is_dirty.replace(true);
@@ -338,6 +378,7 @@ impl HorizontalStack {
     }
 
     pub fn insert(&self, idx: usize, el: Box<dyn Element>) {
+        self.last_pin.borrow_mut().take();
         Self::sanitize_el_location(&*el);
         self.els.borrow_mut().insert(idx, el.clone());
         self.is_dirty.replace(true);
@@ -345,12 +386,14 @@ impl HorizontalStack {
     }
 
     pub fn remove(&self, idx: usize) {
+        self.last_pin.borrow_mut().take();
         let el = self.els.borrow_mut().remove(idx);
         self.is_dirty.replace(true);
         self.pane.remove_element(&el.id());
     }
 
     pub fn clear(&self) {
+        self.last_pin.borrow_mut().take();
         self.els.borrow_mut().clear();
         self.pane.clear_elements();
     }
@@ -416,6 +459,20 @@ impl HorizontalStack {
 
     /// normalize all the locations within the stack
     pub fn normalize_locations(&self, dr: &DrawRegion) {
+        // Undo the previous last-element end pin so its declared width takes
+        // part in re-normalization; otherwise it absorbs every resize as
+        // FULL - start.
+        if let Some((start, width)) = self.last_pin.borrow_mut().take() {
+            if let Some(el) = self.last() {
+                let loc = el.get_dyn_location_set().clone();
+                if loc.get_dyn_start_x() == start && loc.get_dyn_end_x() == DynVal::FULL {
+                    let mut loc = loc;
+                    loc.set_dyn_width(width);
+                    el.set_dyn_location_set(loc);
+                }
+            }
+        }
+
         let mut widths: Vec<DynVal> = self
             .els
             .borrow()
@@ -437,6 +494,11 @@ impl HorizontalStack {
         let Some(el) = self.last() else {
             return;
         };
+        // Remember the unpinned width so the next resize can restore it.
+        if let Some(width) = widths.last().cloned() {
+            *self.last_pin.borrow_mut() =
+                Some((el.get_dyn_location_set().get_dyn_start_x(), width));
+        }
         let l = el.get_dyn_location_set().clone().with_end_x(DynVal::FULL);
         el.set_dyn_location_set(l);
     }

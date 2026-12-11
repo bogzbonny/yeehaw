@@ -8,7 +8,10 @@ use {
     portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize},
     std::{
         io::{BufWriter, Read, Write},
-        sync::{atomic::{AtomicBool, Ordering}, Arc, RwLock},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, RwLock,
+        },
     },
     tokio::task::spawn_blocking,
 };
