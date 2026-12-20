@@ -14,6 +14,37 @@ pub mod element;
 pub mod elements;
 pub mod errors;
 pub mod event;
+
+#[cfg(unix)]
+mod input;
+#[cfg(not(unix))]
+mod input {
+    use crossterm::event::{Event, EventStream};
+    use futures::StreamExt;
+
+    pub(crate) struct EventReader {
+        inner: EventStream,
+    }
+
+    impl EventReader {
+        pub(crate) fn new() -> Self {
+            Self {
+                inner: EventStream::new(),
+            }
+        }
+
+        pub(crate) async fn next(&mut self) -> Option<Event> {
+            loop {
+                match self.inner.next().await {
+                    Some(Ok(ev)) => return Some(ev),
+                    Some(Err(e)) => println!("Error: {e:?}\r"),
+                    None => return None,
+                }
+            }
+        }
+    }
+}
+
 pub mod keyboard;
 pub mod organizer;
 pub mod sorting_hat;

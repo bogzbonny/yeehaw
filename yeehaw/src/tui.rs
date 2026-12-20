@@ -7,14 +7,16 @@ use {
     crossterm::{
         cursor::{self, MoveTo},
         event::{
-            DisableMouseCapture, EnableMouseCapture, Event as CTEvent, EventStream,
-            KeyEvent as CTKeyEvent, MouseEvent as CTMouseEvent, MouseEventKind,
+            DisableMouseCapture, EnableMouseCapture, Event as CTEvent, KeyEvent as CTKeyEvent,
+            KeyboardEnhancementFlags, MouseEvent as CTMouseEvent, MouseEventKind,
+            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute, queue, style, terminal,
     },
-    futures::{future::FutureExt, StreamExt},
+    futures::future::FutureExt,
     std::collections::HashMap,
     std::io::{stdout, Write},
+    std::sync::atomic::{AtomicBool, Ordering},
     std::{cell::RefCell, rc::Rc},
     tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender},
     tokio::sync::watch::{Receiver as WatchReceiver, Sender as WatchSender},
@@ -26,6 +28,9 @@ use {
 /// drawing may consume excessive CPU time and starve events from being processed.
 /// recommended setting: 35ms (28.6 frames per second, like a vhs)
 pub const DEFAULT_ANIMATION_SPEED: Duration = Duration::from_millis(35);
+
+/// True while a full-screen TUI has pushed kitty keyboard enhancement flags.
+static KEYBOARD_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// configuration of a tui instance
 pub struct Tui {
@@ -216,7 +221,8 @@ impl Tui {
     }
 
     async fn launch(&mut self) -> Result<(), Error> {
-        let mut reader = EventStream::new();
+        let mut reader = crate::input::EventReader::new();
+        let mut last_size = terminal::size().ok();
         self.launch_instant = std::time::Instant::now();
 
         loop {
@@ -226,7 +232,7 @@ impl Tui {
             tokio::select! {
                 ev_res = event => {
                     match ev_res {
-                        Some(Ok(ev)) => {
+                        Some(ev) => {
                             match ev {
                                 CTEvent::Key(key_ev) => {
                                     //debug!("tui Key event: {:?}", key_ev);
@@ -241,44 +247,8 @@ impl Tui {
                                 }
 
                                 CTEvent::Resize(width, height) => {
-                                    if let Some(inline) = &mut self.inline {
-                                        let scr_height = terminal::size()?.1;
-                                        let mut inline = inline.borrow_mut();
-                                        let last_scr_height = inline.scr_height;
-
-                                        match scr_height.cmp(&last_scr_height) {
-                                            std::cmp::Ordering::Equal => {}
-                                            std::cmp::Ordering::Less => {
-                                                let diff = last_scr_height - scr_height;
-                                                execute!(stdout(), terminal::ScrollDown(diff))?;
-                                                inline.scr_height = scr_height;
-                                                inline.cursor_start_row = inline.cursor_start_row.saturating_sub(diff);
-                                            }
-                                            std::cmp::Ordering::Greater => {
-                                                let diff = scr_height - last_scr_height;
-                                                execute!(stdout(), terminal::ScrollUp(diff))?;
-
-                                                inline.scr_height = scr_height;
-                                                inline.cursor_start_row += diff;
-                                                let cur_row = inline.cursor_start_row;
-                                                let tui_height = inline.tui_height;
-
-                                                // if increasing the screen height, and the tui is not
-                                                // fully visible, then move the cursor start row up
-                                                let offset = (cur_row + tui_height).saturating_sub(scr_height);
-                                                inline.cursor_start_row = cur_row.saturating_sub(offset);
-                                            }
-                                        }
-                                    }
-
-                                    let ctx = self.context();
-                                    // Use the size carried by the resize event; querying the
-                                    // terminal here can observe a stale/intermediate size.
-                                    let loc = DynLocation::new_fixed(0, width as i32, 0, height as i32);
-                                    // There should only be one element at index 0 in the upper level EO
-                                    self.cup.eo.update_el_primary_location(self.main_el_id.clone(), loc);
-                                    let _ = self.cup.eo.get_element(&self.main_el_id).expect("main element missing").receive_event(&ctx, Event::Resize{});
-                                    self.clear_screen()?;
+                                    last_size = Some((width, height));
+                                    self.handle_resize(width, height)?;
                                 }
                                 _ => {}
                             }
@@ -287,7 +257,6 @@ impl Tui {
                             // the animation speed is not met
                             self.render()?;
                         }
-                        Some(Err(e)) => println!("Error: {e:?}\r"),
                         None => break Ok(()),
                     }
                 }
@@ -316,10 +285,67 @@ impl Tui {
                     if self.process_mouse_backlog()? {
                         break Ok(());
                     }
+                    // The custom input reader has no SIGWINCH handler, so poll
+                    // the terminal size on the animation tick instead.
+                    if let Ok(size) = terminal::size() {
+                        if last_size != Some(size) {
+                            last_size = Some(size);
+                            self.handle_resize(size.0, size.1)?;
+                        }
+                    }
                     self.render()?;
                 },
             };
         }
+    }
+
+    fn handle_resize(&mut self, width: u16, height: u16) -> Result<(), Error> {
+        if let Some(inline) = &mut self.inline {
+            let scr_height = terminal::size()?.1;
+            let mut inline = inline.borrow_mut();
+            let last_scr_height = inline.scr_height;
+
+            match scr_height.cmp(&last_scr_height) {
+                std::cmp::Ordering::Equal => {}
+                std::cmp::Ordering::Less => {
+                    let diff = last_scr_height - scr_height;
+                    execute!(stdout(), terminal::ScrollDown(diff))?;
+                    inline.scr_height = scr_height;
+                    inline.cursor_start_row = inline.cursor_start_row.saturating_sub(diff);
+                }
+                std::cmp::Ordering::Greater => {
+                    let diff = scr_height - last_scr_height;
+                    execute!(stdout(), terminal::ScrollUp(diff))?;
+
+                    inline.scr_height = scr_height;
+                    inline.cursor_start_row += diff;
+                    let cur_row = inline.cursor_start_row;
+                    let tui_height = inline.tui_height;
+
+                    // if increasing the screen height, and the tui is not
+                    // fully visible, then move the cursor start row up
+                    let offset = (cur_row + tui_height).saturating_sub(scr_height);
+                    inline.cursor_start_row = cur_row.saturating_sub(offset);
+                }
+            }
+        }
+
+        let ctx = self.context();
+        // Use the size carried by the resize event; querying the
+        // terminal here can observe a stale/intermediate size.
+        let loc = DynLocation::new_fixed(0, width as i32, 0, height as i32);
+        // There should only be one element at index 0 in the upper level EO
+        self.cup
+            .eo
+            .update_el_primary_location(self.main_el_id.clone(), loc);
+        let _ = self
+            .cup
+            .eo
+            .get_element(&self.main_el_id)
+            .expect("main element missing")
+            .receive_event(&ctx, Event::Resize {});
+        self.clear_screen()?;
+        Ok(())
     }
 
     pub fn close(&mut self) -> Result<(), Error> {
@@ -580,21 +606,32 @@ pub fn sc_startup() -> Result<(), Error> {
         sc,
         cursor::Hide,
         terminal::EnterAlternateScreen,
+        // Disambiguate escape codes so Ctrl+I arrives as CSI-u instead of 0x09
+        // (the legacy Tab byte). Push after entering the alternate screen: the
+        // kitty protocol keeps an independent mode stack per screen.
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        // xterm modifyOtherKeys level 2. WezTerm honors this by default (its
+        // kitty protocol support is opt-in), so Ctrl+I also arrives on WezTerm
+        // as CSI 27;5;105~ instead of legacy 0x09 (Tab).
+        style::Print("\x1b[>4;2m"),
         EnableMouseCapture
     )?;
+    KEYBOARD_ENHANCEMENT_ACTIVE.store(true, Ordering::SeqCst);
     terminal::enable_raw_mode()?;
     Ok(())
 }
 
 pub fn sc_closedown() -> Result<(), Error> {
     let mut sc = stdout();
-    execute!(
-        sc,
-        style::ResetColor,
-        cursor::Show,
-        terminal::LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
+    let restore_keyboard = KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::SeqCst);
+    queue!(sc, style::ResetColor, cursor::Show)?;
+    if restore_keyboard {
+        // Restore keyboard encoding before leaving the alternate screen so
+        // neither mode leaks into the next full-screen app.
+        queue!(sc, PopKeyboardEnhancementFlags)?;
+        queue!(sc, style::Print("\x1b[>4;0m"))?;
+    }
+    execute!(sc, terminal::LeaveAlternateScreen, DisableMouseCapture)?;
     terminal::disable_raw_mode()?;
     Ok(())
 }
